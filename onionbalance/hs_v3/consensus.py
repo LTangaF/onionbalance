@@ -1,5 +1,6 @@
 import datetime
 import base64
+import gc
 import hashlib
 
 import stem
@@ -43,17 +44,40 @@ class Consensus(object):
         # Fetch the current md consensus from the control port
         md_consensus_str = my_onionbalance.controller.get_md_consensus().encode()
         try:
-            self.consensus = NetworkStatusDocumentV3(md_consensus_str)
+            new_consensus = NetworkStatusDocumentV3(md_consensus_str)
         except ValueError:
             logger.warning("No valid consensus received. Waiting for one...")
             return
 
-        # Check if it's live
+        # Check if it's live before committing to the new consensus
+        # (is_live() reads self.consensus, so we peek at the new one)
+        old_consensus = self.consensus
+        self.consensus = new_consensus
         if not self.is_live():
             logger.info("Loaded consensus is not live. Waiting for a live one.")
+            self.consensus = old_consensus  # restore — don't replace a live one with a dead one
             return
 
+        # --- Free old descriptor objects before building new ones ---
+        # stem's descriptor objects hold internal cross-references (raw
+        # content strings, parsed OrderedDicts, PGP blocks) that prevent
+        # the GC from reclaiming them promptly on simple reassignment.
+        # Over many refresh cycles this causes steady memory growth that
+        # eventually triggers OOM kills.
+        # Ref: https://github.com/torproject/stem/pull/156
+        old_nodes = self.nodes
         self.nodes = self._initialize_nodes()
+
+        if old_nodes is not None:
+            for node in old_nodes:
+                node.microdescriptor = None
+                node.routerstatus = None
+            del old_nodes
+        if old_consensus is not None:
+            old_consensus.routers = None
+            del old_consensus
+
+        gc.collect()
 
     def get_routerstatuses(self):
         """Give access to the routerstatus entries in this consensus"""
